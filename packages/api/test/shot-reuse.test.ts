@@ -1,5 +1,5 @@
-import {afterAll,expect,test} from "bun:test";
-import {mkdtempSync,readFileSync,writeFileSync,rmSync} from "node:fs";
+import {afterAll,expect,spyOn,test} from "bun:test";
+import {mkdtempSync,readFileSync,writeFileSync,rmSync,unlinkSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {createApiServer} from "../src/server";
@@ -10,6 +10,8 @@ import {CostLedger,OperatorReviewQueue} from "../../operator/src/index";
 import {validateSnapshot,type StateSnapshot} from "../../storage/src/snapshots";
 import {createReusePlan,renderInputHash,renderShots,renderRecord} from "../../planner/src/shot-reuse";
 import {CAST_INPUT} from "../../../test/fixtures/casting";
+import {DeterministicMockProvider} from "../../generator/src/index";
+import {RichAnimaticProvider} from "../../generator/src/animatic";
 const SCRIPT="EXT. GARDEN - DAY\n\nSpud waves beside a gate.\n\nThe gate closes.\n\nINT. ROOM - NIGHT\n\nA lamp glows.";
 const originalEnv=Object.fromEntries(["HV_TOKEN_SECRET","HV_ANIMATIC_PROVIDER_POOL","HV_PROVIDER_POOL","HV_NARRATION","HV_ANIMATIC_CAPTIONS"].map(key=>[key,process.env[key]]));afterAll(()=>{for(const [key,value]of Object.entries(originalEnv)){if(value===undefined)delete process.env[key];else process.env[key]=value;}});
 const fixtures:{root:string;server:ReturnType<typeof createApiServer>}[]=[];afterAll(async()=>{for(const f of fixtures){await f.server.stop(true);rmSync(f.root,{recursive:true,force:true});}});
@@ -29,6 +31,145 @@ async function fixture(){
   const manifest=(job:Job)=>JSON.parse(readFileSync(join(paths.artifactRoot,job.output!.manifestPath),"utf8"));
   return {root,paths,server,call,owner,base,projects,store,ledger,worker,enqueue,render,approve,save,manifest};
 }
+
+function revisionClient(f: Awaited<ReturnType<typeof fixture>>) {
+  const post = (suffix: string, body: unknown) => f.call(f.base + suffix, "POST", body, f.owner.token);
+  const quote = async (request: object) => {
+    const response = await post("/jobs/quote", request);
+    expect(response.status, await response.clone().text()).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    return await response.json() as {quoteRevision: string; freshShotIds: string[]; reusedShotIds: string[]; budgetReservedUsd: number};
+  };
+  const submit = async (request: object) => {
+    const response = await post("/jobs", request);
+    expect(response.status, await response.clone().text()).toBe(202);
+    const result = await response.json() as {jobId: string; admitted: boolean};
+    expect(result.admitted).toBe(true);
+    const job = await f.worker();
+    expect(job?.status, job?.failureReason ?? job?.cancelReason).toBe("done");
+    expect(job!.id).toBe(result.jobId);
+    expect(await (await post("/jobs", request)).json()).toMatchObject({jobId: job!.id, admitted: false});
+    return job!;
+  };
+  return {post, quote, submit};
+}
+
+test("a take adoption invalidates the old approval and only the explicitly approved revised shot reaches the provider", async () => {
+  const f = await fixture(), {post, quote, submit} = revisionClient(f);
+  const before = await f.render();
+  await f.approve(before);
+  const original = await f.render({stage: "final", animaticJobId: before.id});
+  const view = await (await f.call(f.base + "/direction", "GET", undefined, f.owner.token)).json() as
+    {plan: {seed: number; sourceHash: string; source: {id: string}}[]};
+  const shot = view.plan[1]!, shotId = shot.source.id;
+  expect(shot.seed).toBe(renderShots(before)[1]!.seed);
+  const versions = {expectedScriptVersion: 1, expectedCastingVersion: 0, expectedDirectionVersion: 0};
+  const takes = {stage: "take-preview", ...versions, settings: {shotId, sourceHash: shot.sourceHash,
+    takes: [35, 85].map((lensMm, i) => ({label: "Take " + "AB"[i], seed: shot.seed + i, settings: {lensMm}}))}};
+  const previews = spyOn(RichAnimaticProvider.prototype, "generate");
+  const finals = spyOn(DeterministicMockProvider.prototype, "generate");
+  const noDispatch = async (jobs: number) => {
+    expect(f.store.all()).toHaveLength(jobs);
+    expect(await f.worker()).toBeNull();
+    expect(previews).not.toHaveBeenCalled();
+    expect(finals).not.toHaveBeenCalled();
+    expect(f.ledger.reservedUsd()).toBe(0);
+  };
+  try {
+    const estimate = await (await post("/takes/quote", takes)).json() as {providerPlanRevision: string};
+    expect((await post("/takes", takes)).status).toBe(409);
+    await noDispatch(2);
+    expect((await post("/takes", {...takes, generationApproved: true, providerPlanRevision: estimate.providerPlanRevision})).status).toBe(202);
+    const group = await f.worker();
+    expect(group?.status).toBe("done");
+    expect(previews).toHaveBeenCalled();
+    previews.mockClear();
+    expect((await post("/takes/" + group!.id + "/adopt", {takeId: "take-b", ...versions})).status).toBe(200);
+    expect((await post("/jobs", {stage: "final", animaticJobId: before.id})).status).toBe(409);
+    const revision = {...versions, expectedDirectionVersion: 1, revisionShotId: shotId, stage: "animatic", sourceJobId: before.id};
+    expect((await post("/jobs/quote-typo", {})).status).toBe(404);
+    expect((await post("/jobs/quote", {})).status).toBe(400);
+    expect((await post("/jobs/quote", {...revision, sourceJobId: original.id})).status).toBe(409);
+    expect((await post("/jobs/quote", {...revision, sourceJobId: crypto.randomUUID()})).status).toBe(409);
+    expect((await post("/jobs/quote", {...revision, revisionShotId: "shot-1-1"})).status).toBe(409);
+    const previewQuote = await quote(revision);
+    expect(previewQuote).toMatchObject({freshShotIds: [shotId], reusedShotIds: ["shot-1-1", "shot-2-1"], budgetReservedUsd: 0});
+    const approved = {...revision, generationApproved: true, quoteRevision: previewQuote.quoteRevision};
+    expect((await post("/jobs", {...approved, generationApproved: false})).status).toBe(409);
+    expect((await post("/jobs", {...approved, quoteRevision: "0".repeat(64)})).status).toBe(409);
+    expect((await post("/jobs", {...approved, reuseUnchanged: false})).status).toBe(400);
+    await noDispatch(3);
+    const preview = await submit(approved);
+    expect(previews).toHaveBeenCalled();
+    previews.mockClear();
+    const finish = {...revision, stage: "final", sourceJobId: original.id, animaticJobId: preview.id};
+    expect((await post("/jobs/quote", {...finish, sourceJobId: null})).status).toBe(409);
+    const finalQuote = await quote(finish);
+    expect(finalQuote.freshShotIds).toEqual([shotId]);
+    const confirmed = {...finish, generationApproved: true, quoteRevision: finalQuote.quoteRevision};
+    expect((await post("/jobs", confirmed)).status).toBe(403);
+    await f.approve(preview);
+    expect((await post("/jobs", {stage: "final", animaticJobId: preview.id})).status).toBe(409);
+    expect((await post("/jobs", {...confirmed, quoteRevision: previewQuote.quoteRevision})).status).toBe(409);
+    await noDispatch(4);
+    const final = await submit(confirmed);
+    expect(finals).toHaveBeenCalled();
+    for (const [source, revised] of [[before, preview], [original, final]] as const) {
+      expect(revised.shotReuse!.forceShotIds).toEqual([shotId]);
+      expect(revised.shotReuse!.shots.map(record => [record.jobId, record.shotId])).toEqual([[source.id, "shot-1-1"], [source.id, "shot-2-1"]]);
+      expect([...new Set(f.ledger.all().filter(event => event.jobId === revised.id).map(event => event.shotId))]).toEqual([shotId]);
+    }
+
+    // A different cut still has valid bytes for the first shot. Losing the chosen
+    // source after approval must stop the copy without shopping for alternatives.
+    const another = {...revision, sourceJobId: preview.id};
+    const anotherQuote = await quote(another);
+    const queued = await post("/jobs", {...another, generationApproved: true, quoteRevision: anotherQuote.quoteRevision});
+    expect(queued.status).toBe(202);
+    unlinkSync(join(f.paths.artifactRoot, preview.output!.shotRenders![0]!.files.video.path));
+    const stopped = await f.worker();
+    expect(stopped?.status).toBe("cancelled");
+    expect(stopped?.cancelReason).toContain("unavailable");
+    expect(previews).not.toHaveBeenCalled();
+    expect(f.ledger.all().filter(event => event.jobId === stopped!.id)).toEqual([]);
+  } finally {previews.mockRestore(); finals.mockRestore();}
+}, 90000);
+
+test("first final quotes every shot, binds the exact estimate and refuses stale approval after an edit", async () => {
+  const f = await fixture(), {post, quote, submit} = revisionClient(f);
+  const before = await f.render();
+  await f.save("shot-1-2", {lensMm: 85});
+  const revision = {expectedScriptVersion: 1, expectedCastingVersion: 0, expectedDirectionVersion: 1,
+    revisionShotId: "shot-1-2", stage: "animatic", sourceJobId: before.id};
+  const preview = await submit({...revision, generationApproved: true, quoteRevision: (await quote(revision)).quoteRevision});
+  const finish = {...revision, stage: "final", sourceJobId: null, animaticJobId: preview.id};
+  const estimate = await quote(finish);
+  expect(estimate.freshShotIds).toEqual(["shot-1-1", "shot-1-2", "shot-2-1"]);
+  expect(estimate.reusedShotIds).toEqual([]);
+  await f.approve(preview);
+  const approved = {...finish, generationApproved: true, quoteRevision: estimate.quoteRevision};
+  const previousCap = process.env.HV_COST_CAP_PER_SHOT_USD;
+  try {
+    process.env.HV_COST_CAP_PER_SHOT_USD = previousCap === "3" ? "2" : "3";
+    expect((await post("/jobs", approved)).status).toBe(409);
+    expect(f.store.all()).toHaveLength(2);
+  } finally {
+    if (previousCap === undefined) delete process.env.HV_COST_CAP_PER_SHOT_USD;
+    else process.env.HV_COST_CAP_PER_SHOT_USD = previousCap;
+  }
+  await f.save("shot-1-2", {lensMm: 50});
+  expect((await post("/jobs", approved)).status).toBe(409);
+  expect((await post("/jobs", {...approved, expectedDirectionVersion: 2})).status).toBe(409);
+  expect(await f.worker()).toBeNull();
+
+  const next = {...revision, expectedDirectionVersion: 2, sourceJobId: preview.id};
+  const current = await submit({...next, generationApproved: true, quoteRevision: (await quote(next)).quoteRevision});
+  const first = {...finish, expectedDirectionVersion: 2, animaticJobId: current.id};
+  const freshQuote = await quote(first);
+  await f.approve(current);
+  const final = await submit({...first, generationApproved: true, quoteRevision: freshQuote.quoteRevision});
+  expect(final.output!.shotRenders!.filter(row => !row.reusedFrom).map(row => row.shotId)).toEqual(freshQuote.freshShotIds);
+}, 45000);
 test("selective preview and final renders regenerate changed shots, preserve exact media and retain fresh approval",async()=>{
   const f=await fixture(),preview=await f.render();expect(preview.output!.shotRenders).toHaveLength(3);await f.approve(preview);const final=await f.render({stage:"final",animaticJobId:preview.id});
   await f.save("shot-1-1",{durationFrames:90,previewMove:"static"});expect((await f.enqueue({stage:"final",animaticJobId:preview.id,reuseUnchanged:true})).status).toBe(409);

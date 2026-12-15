@@ -28,6 +28,7 @@ import {CartesiaAudioProvider} from "../../generator/src/cartesia-audio";
 import {ElevenLabsAudioProvider} from "../../generator/src/elevenlabs-audio";
 import {PostgresAudioLedger} from "../../storage/src/audio-ledger";
 import {generationStage,isTakeStage} from "../../planner/src/render-stage";
+import {assertShotApproval, needsShotApproval} from "../../planner/src/shot-approval";
 import {validateReusePlan,sourceRenderRecord,ShotReuseError} from "../../planner/src/shot-reuse";
 import {validateLivingScriptJob,validateLivingScriptClips,assertLivingScriptPreviewApproval} from "../../planner/src/living-script-job-context";
 import {assertLivingScriptGenerationCurrent} from "../../planner/src/living-script-jobs";
@@ -598,7 +599,10 @@ export async function processNextJob(
                 id: attemptId, projectId: job.projectId, jobId: job.id, shotId: shot.id, provider: provider.name,
                 workerId, leaseVersion: job.leaseVersion!, estimateUsd: estimate, shotCapUsd, routeDecisionId, model: provider.model, capabilityRevision: provider.capabilities?.revision,
               }, now());
-              else await context.ledger.assertCanSpend(job.id, estimate, {id: shot.id, capUsd: shotCapUsd});
+              else {
+                await context.ledger.assertCanSpend(job.id, estimate, {id: shot.id, capUsd: shotCapUsd});
+                if (needsShotApproval(job)) assertShotApproval(job, await context.projects?.peekProject(job.projectId), now());
+              }
               const dispatchedAttemptId = attemptId;
               const dispatchedSpan=attemptSpan;
               return {onProviderRequest: async receipt => {

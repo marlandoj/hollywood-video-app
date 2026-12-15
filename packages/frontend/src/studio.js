@@ -9,6 +9,8 @@
  * through DOM properties, never as markup.
  */
 import {composeScore, scoreDirection, scoreRecord} from "./score.js";
+import {checkedQuote, finishedCut, loadAudition, pictureOf, retainedSession, revisionOf, revisionRequest} from "./shot-revision.js";
+export {revisionOf};
 import {CREDITS_CLIP_ID, CREDITS_GRAPHIC_ID, PERSONA_TITLES, TITLE_GRAPHIC_ID, continuityChecked, creditRows, filmTitle, frameSize, samePlan, titleOperation, titlePlans} from "./titles.js";
 export {PERSONA_TITLES};
 export const BLOCKING_CONCERNS = ["public_figure", "content_policy", "empty_script"];
@@ -28,6 +30,7 @@ export const STEP_TITLES = {
   pitch: "Bring your script to the studio.",
   questions: "A few questions from the crew",
   look: "Approval 1 of 3: the plan",
+  revision: "Review your shot revision",
   "rough-cut": "Approval 2 of 3: the storyboard and rough cut",
   final: "Approval 3 of 3: your film",
   // HV-022-24: only while the operator switches studio lip-sync on, between the voices and the score.
@@ -171,6 +174,7 @@ const RESUMED_ROUGH_CUT = "This is the rough cut you already paid for, so approv
 export function createStudioFlow({api, getProject, setProject, wait = ms => new Promise(resolve => setTimeout(resolve, ms)), onProgress = () => {}, storage,
   fetchImage = async url => { const response = await fetch(url); if (!response.ok) throw new Error('A storyboard still could not be read.'); return response.arrayBuffer(); }}) {
   let state = {step: "pitch"};
+  let previousCut = null;
   // The creator's last answers to the crew, which the Composer reads (HV-024-02).
   let answered = [];
   // The script as pitched, which the Editor reads for the title page (HV-025-03).
@@ -328,7 +332,8 @@ export function createStudioFlow({api, getProject, setProject, wait = ms => new 
       try { const titled = await titleFinal(final, finished); if (titled.cut) final = titled.cut; else notes.push(titled.note); }
       catch (error) { notes.push(`Editor: the title and credits could not be added (${error.message}); the film is shared without them.`); }
     }
-    state = {...state, step: "final", final, finishNotes: notes, reusedNote: reusedNote(), spend: await spend()};
+    state = {...state, step: "final", final, picture, voiced, scored, musicCredit: sound.credit,
+      finishNotes: notes, reusedNote: reusedNote(), spend: await spend()};
     return state;
   }
 
@@ -466,6 +471,13 @@ export function createStudioFlow({api, getProject, setProject, wait = ms => new 
    * With no authorized catalogue the final keeps its temporary voices.
    */
   async function voiceFinal(final) {
+    // A shot quote authorizes picture only. Reapply the approved reads by ID
+    // if they still fit the new source. Never order replacement voice takes.
+    if (revisionOf(final)) {
+      const reads = state.voiced?.dialogueReplacement?.edits ?? [];
+      const ids = new Set(reads.map(edit => edit.audition?.jobId).filter(Boolean));
+      return ids.size ? applyVoices(final, ids) : null;
+    }
     const takes = await api(projectPath("/audio-takes"), {headers: auth()});
     if (!takes.enabled) return null;
     const characters = new Map(takes.characters.map(character => [character.id, character]));
@@ -507,11 +519,16 @@ export function createStudioFlow({api, getProject, setProject, wait = ms => new 
       onProgress(`The cast is recording: ${done} of ${ids.size} lines done.`);
       await wait(TAKE_POLL_INTERVAL_MS);
     }
+    return applyVoices(final, ids);
+  }
+
+  async function applyVoices(final, ids) {
     const dialogue = await api(projectPath(`/dialogue/${final.id}`), {headers: auth()});
     const edits = dialogue.lines.flatMap(line => {
       const read = line.auditions.find(audition => ids.has(audition.jobId) && !audition.unavailable);
       return read ? [{shotId: line.shotId, index: line.index, sourceHash: line.sourceHash, auditionJobId: read.jobId, auditionRevision: read.revision}] : [];
     });
+    if (revisionOf(final) && edits.length !== ids.size) throw new Error("A retained voice is unavailable or no longer fits this cut.");
     if (!edits.length) return null;
     onProgress("Laying the cast's voices into the final.");
     const queued = await askFinishing("voices", projectPath(`/dialogue/${final.id}`), `crew-voices-${final.id}`, {generationApproved: true,
@@ -618,6 +635,19 @@ export function createStudioFlow({api, getProject, setProject, wait = ms => new 
    * route answers. `sound.ambience` says whether they did, so the credits name them only then.
    */
   async function scoreFinal(cut, tone, notes = [], sound = {credit: null, ambience: false}, picture = cut) {
+    if (revisionOf(picture)) {
+      // A fresh cue would be a separate purchase. Carry over the original
+      // approved sound session only while its timeline and assets still fit.
+      const session = state.scored?.soundMix?.session;
+      if (!session) return null;
+      const path = projectPath(`/sound-mixes/${cut.id}`);
+      const quote = await api(path, {headers: auth()});
+      const queued = await askFinishing("score", path, `crew-score-${cut.id}`, {generationApproved: true,
+        sourceRevision: quote.sourceRevision, engineVersion: quote.engineVersion, session: retainedSession(session, quote.durationSec)});
+      sound.credit = state.musicCredit;
+      sound.ambience = session.cues.some(cue => cue.role === "ambience");
+      return pollJob(queued.jobId);
+    }
     const direction = scoreDirection({tone, answers: answered});
     if (!direction.enabled) return null;
     const quote = await api(projectPath(`/sound-mixes/${cut.id}`), {headers: auth()});
@@ -801,8 +831,67 @@ export function createStudioFlow({api, getProject, setProject, wait = ms => new 
     return state;
   }
 
+  // Adoption saves direction, never footage or approval. The previous film
+  // remains the source of final clips even after the new preview is made.
+  async function estimateRevision() {
+    const revision = state.revision;
+    if (!revision) throw new Error("Choose a take direction first.");
+    const request = revisionRequest(revision, state.step === "rough-cut" ? state.animatic : null);
+    state = {...state, estimate: null};
+    const quote = await api(projectPath("/jobs/quote"), json("POST", request));
+    if (state.revision !== revision) throw new Error("The shot changed. Check the new estimate.");
+    state = {...state, estimate: checkedQuote(request, quote)};
+    return state;
+  }
+
+  async function revisedPreview(animatic) {
+    state = {...state, step: "rough-cut", animatic, estimate: null, lookNotes: [], pending: null};
+    state = {...state, spend: await spend()};
+    return estimateRevision();
+  }
+
   return {
     get state() { return state; },
+    audition(shotId) {
+      const picture = pictureOf(state);
+      if (!["rough-cut", "final"].includes(state.step) || picture?.sequence || state.revision ||
+          !picture?.shotRenders?.some(row => row.shotId === shotId)) throw new Error("Choose a shot from a finished reel or short.");
+      return loadAudition({api, getProject, picture, shotId});
+    },
+    async adopted(directionVersion, {shotId, label}) {
+      const picture = pictureOf(state), fromFinal = state.step === "final";
+      previousCut = state;
+      const revision = {shotId, label, directionVersion, scriptVersion: picture.scriptVersion, castingVersion: picture.castingVersion,
+        previewId: fromFinal ? picture.animaticJobId : picture.id, finalId: fromFinal ? picture.id : null};
+      reused = false;
+      state = {...state, step: "revision", revision, estimate: null, reusedNote: null, resumedNote: null, reviewUrl: null};
+      state = {...state, spend: await spend()};
+      return estimateRevision();
+    },
+    estimateRevision,
+    get canReturn() { return !!previousCut && !!state.revision && !state.pending; },
+    returnToCut() {
+      if (!this.canReturn) throw new Error("The previous cut is unavailable.");
+      state = {...previousCut, spend: state.spend, savedEdit: true,
+        resumedNote: "Your new direction is saved. This earlier cut and its review links are unchanged."};
+      previousCut = null;
+      return state;
+    },
+    async approveRevision() {
+      const {estimate, revision, step} = state;
+      if (!estimate || !revision) throw new Error("Review the estimate for this cut first.");
+      const {request, quote} = estimate;
+      state = {...state, estimate: null};
+      if (step === "rough-cut") {
+        await api(projectPath("/animatic/decision"), json("POST", {animaticJobId: request.animaticJobId, decision: "approved"}));
+      }
+      const queued = await askForRender(projectPath("/jobs"), {...request, quoteRevision: quote.quoteRevision, generationApproved: true});
+      const job = await pollJob(queued.jobId);
+      if (request.stage === "animatic") return revisedPreview(job);
+      previousCut = null;
+      state = {...state, step: "final", revision: null, final: job, picture: job, finishNotes: [], reviewUrl: null};
+      return finishFinal(job);
+    },
     /** HV-030-39: what each finishing step of a resumed feature did: kept, waited on, made, or retried and why. */
     get finishLog() { return finishLog; },
 
@@ -837,13 +926,26 @@ export function createStudioFlow({api, getProject, setProject, wait = ms => new 
       pitched = script;
       answered = [];
       const final = finished("final"), animatic = finished("animatic");
+      const finishedFilm = finishedCut(project.jobs, final);
+      previousCut = null;
       // HV-016-11: a render the creator walked away from is still running on the server. It is not a
       // film yet and it is not nothing; the step below it is where they were, and `waitForPending`
       // is how they get the rest.
       const inFlight = of("final", "queued", "running") ?? of("animatic", "queued", "running");
       const pending = inFlight ? {stage: inFlight.stage, jobId: inFlight.id, status: inFlight.status} : null;
+      // A completed revision preview can be newer than the film it replaces.
+      // Resume at its quote, never at the ordinary full-film approval button.
+      const latest = inFlight ?? animatic;
+      if (revisionOf(latest) && (!final || project.jobs.indexOf(latest) > project.jobs.indexOf(final))) {
+        const revision = {shotId: revisionOf(latest), finalId: final?.id ?? null, scriptVersion: latest.scriptVersion,
+          directionVersion: latest.directionVersion, castingVersion: latest.castingVersion};
+        state = {...finishedFilm, step: "rough-cut", script, revision, animatic, pending, resumed: "rough-cut", spend: await spend()};
+        if (final) previousCut = {...finishedFilm, step: "final", script, animatic: project.jobs.find(job => job.id === final.animaticJobId)};
+        return pending ? state : estimateRevision();
+      }
       if (final) {
-        state = {step: "final", script, final, resumed: "final", spend: await spend(), resumedNote: RESUMED_FINAL};
+        state = {step: "final", script, ...finishedFilm, resumed: "final", spend: await spend(), resumedNote: RESUMED_FINAL};
+        state.animatic = project.jobs.find(job => job.id === final.animaticJobId);
       } else if (pending?.stage === "final" && animatic) {
         state = {step: "rough-cut", script, animatic, pending, resumed: "rough-cut", spend: await spend(),
           resumedNote: "Your final film is still being made — it is " + pending.status + " on the server, and it is already paid for. Wait for it here, or come back later; "
@@ -884,9 +986,10 @@ export function createStudioFlow({api, getProject, setProject, wait = ms => new 
       // HV-016-16: the note above the step said the render was still being made. Once it is done
       // the note is the one a project that had already finished it resumes with.
       if (pending.stage === "final") {
-        state = {...rest, step: "final", final: job, resumed: "final", resumedNote: RESUMED_FINAL};
+        state = {...rest, step: "final", revision: null, final: job, resumed: "final", resumedNote: RESUMED_FINAL};
         return finishFinal(job);
       }
+      if (state.revision) return revisedPreview(job);
       state = {...rest, step: "rough-cut", animatic: job, resumed: "rough-cut", resumedNote: RESUMED_ROUGH_CUT, spend: await spend(),
         lookNotes: ["Cinematographer: the storyboard stills were not pinned as the final's first frames, because the crew's plan was not retained; the final begins from the script."]};
       return state;
@@ -1041,6 +1144,7 @@ export function createStudioFlow({api, getProject, setProject, wait = ms => new 
     /** Approval 2, the rough cut: approve it and make the final, or send the crew back. */
     async approveRoughCut() {
       if (state.step !== "rough-cut") throw new Error("Watch the rough cut first.");
+      if (state.revision) throw new Error("Review the shot revision estimate before making this film.");
       // HV-030-37: a resumed feature says how this final is asked for (`resumeFeature`); any other rough cut has nothing here.
       const resume = state.finalResume ?? {};
       if (!resume.approved && !resume.jobId) await api(projectPath("/animatic/decision"), json("POST", {animaticJobId: state.animatic.id, decision: "approved"}));
@@ -1165,7 +1269,7 @@ export function lipSyncSummary(view) {
     needs: waiting ? `${waiting} other on-camera line${waiting === 1 ? " needs" : "s need"} a face point chosen under Direct lip-sync first.` : ""};
 }
 
-export function initStudio({root, api, getProject, setProject, attach, assetUrl, storage}) {
+export function initStudio({root, api, getProject, setProject, attach, assetUrl, storage, initTakes}) {
   const node = (tag, text, className) => {const element = document.createElement(tag); if (text !== undefined) element.textContent = text; if (className) element.className = className; return element;};
   const button = (label, action, className) => {const element = node("button", label, className); element.type = "button"; element.onclick = action; return element;};
   const status = node("p", "", "status"); status.setAttribute("role", "status"); status.setAttribute("aria-live", "polite");
@@ -1189,6 +1293,7 @@ export function initStudio({root, api, getProject, setProject, attach, assetUrl,
 
   const run = async (action, busyMessage) => {
     for (const control of root.querySelectorAll("button,input,textarea,select")) control.disabled = true;
+    for (const video of body.querySelectorAll("video")) video.pause?.();
     tell(busyMessage);
     // The step the creator is on is replaced whole, so the control they pressed is gone by the time
     // this returns and the browser drops focus to the top of the document. Focus is put back on the
@@ -1291,21 +1396,117 @@ export function initStudio({root, api, getProject, setProject, attach, assetUrl,
     body.replaceChildren(...parts);
   }
 
+  async function openAudition(shotId) {
+    for (const control of body.querySelectorAll("button")) control.disabled = true;
+    for (const video of body.querySelectorAll("video")) video.pause();
+    tell("Loading the saved direction and cast…");
+    try {
+      const context = await flow.audition(shotId);
+      const host = node("div");
+      const panel = initTakes({...context, parent: host, assetUrl, quick: true, canEdit: () => true,
+        onClose: () => {render(); body.querySelector(`[data-audition="${shotId}"]`)?.focus();},
+        adopted: (version, choice) => run(() => flow.adopted(version, choice), "Direction saved. Checking which shots can be reused…")});
+      for (const video of body.querySelectorAll("video")) video.hlsInstance?.destroy();
+      body.replaceChildren(host);
+      tell("");
+      await panel.open(context.plan);
+    } catch (error) {
+      render();
+      tell(error.message, true);
+      status.tabIndex = -1;
+      status.focus();
+    }
+  }
+
+  function storyboard(state) {
+    const picture = pictureOf(state), frames = state.animatic?.storyboard ?? [];
+    const rows = picture?.shotRenders ?? [];
+    const editable = !state.revision && !sequencesOf(state) && !picture?.sequence && !picture?.livingScript &&
+      picture?.output && rows.length && initTakes;
+    if (!editable && state.step === "final") return [];
+    const strip = node("div", undefined, "storyboard-strip");
+    const shots = editable ? rows : frames;
+    for (const [index, row] of shots.entries()) {
+      const frame = frames.find(item => item.shotId === row.shotId);
+      const figure = node("figure");
+      if (frame?.url) {
+        const image = node("img");
+        image.src = assetUrl(frame.url); image.alt = ""; image.loading = "lazy";
+        figure.append(image);
+      }
+      if (editable) {
+        const open = button(`Audition shot ${index + 1}`, () => openAudition(row.shotId), "secondary");
+        open.dataset.audition = row.shotId;
+        figure.append(open);
+      }
+      figure.append(node("figcaption", frame?.caption?.slice(0, 140) || row.shotId));
+      strip.append(figure);
+    }
+    return editable ? [node("h3", "Storyboard"), strip] : [strip];
+  }
+
+  function renderReceipt(job) {
+    if (!revisionOf(job)) return [];
+    const copies = job.shotRenders.filter(row => row.reusedFrom);
+    const fresh = job.shotRenders.filter(row => !row.reusedFrom);
+    const result = node("section", undefined, "revision-receipt");
+    result.append(node("strong", `Rendered ${fresh.map(row => row.shotId).join(", ")} · Reused ${copies.length} of ${job.shotRenders.length} shots`));
+    if (copies.length) {
+      result.append(node("p", copies.map(row => row.shotId).join(" · ")));
+      const checksums = node("details");
+      checksums.append(node("summary", "Verified video files · SHA-256"));
+      for (const row of copies) checksums.append(node("p", row.shotId + " · " + row.sha256));
+      result.append(checksums);
+    }
+    return [result];
+  }
+
+  function revisionCost(state) {
+    const box = node("section", undefined, "revision-estimate");
+    const back = () => {
+      if (flow.canReturn) box.append(button("Back to previous cut", () => run(() => flow.returnToCut(), "Opening the previous cut…"), "secondary"));
+    };
+    const quote = state.estimate?.quote, preview = state.step === "revision";
+    if (!quote) {
+      if (!state.pending) box.append(button("Refresh revision estimate", () => run(() => flow.estimateRevision(), "Checking the revision…")));
+      back();
+      return box;
+    }
+    const first = !preview && !state.revision.finalId;
+    const low = exactUsd(quote.minimumEstimateUsd), high = exactUsd(quote.maximumEstimateUsd);
+    const estimate = low === high ? "$" + low : "$" + low + "–$" + high;
+    box.append(node("h3", first ? "First final · render every shot" : preview ? "New rough cut · one fresh shot" : "New final · one fresh shot"),
+      node("p", `Render ${quote.freshShotIds.join(", ")}. ` + (first ? "Draft shots cannot be used as final footage." :
+        quote.reusedShotIds.length ? `Reuse ${quote.reusedShotIds.join(", ")}. If a copy fails verification, the render stops.` : "")),
+      node("strong", `Estimate ${estimate} · Hold $${exactUsd(quote.budgetReservedUsd)} · Cap $${exactUsd(quote.costCapUsd)}`),
+      node("p", preview ? "You’ll review the new rough cut before approving a final." :
+        "This approves picture only. Compatible saved voices and mix settings carry over. No new voice, music or lip-sync purchases.", "environment"),
+      button(preview ? "Approve and render revised preview" : first ? "Approve and render full final" : "Approve and render revised final",
+        () => run(() => flow.approveRevision(), "Verifying sources and preparing the new cut…")));
+    back();
+    return box;
+  }
+
+  function renderRevision(state) {
+    const {label, shotId, directionVersion} = state.revision;
+    body.replaceChildren(heading(STEP_TITLES.revision),
+      node("p", `${label} · ${shotId} · Saved direction ${directionVersion}. The next cut will render this shot from the chosen settings and seed. The draft clip stays in comparison.`),
+      revisionCost(state), spendLine(state));
+  }
+
   function renderRoughCut(state) {
     const video = node("video"); video.controls = true; video.setAttribute("playsinline", "");
-    const board = node("div", undefined, "storyboard-strip");
-    for (const frame of state.animatic.storyboard ?? []) {
-      const figure = node("figure"), image = node("img"); image.src = assetUrl(frame.url); image.alt = frame.caption; image.loading = "lazy";
-      figure.append(image, node("figcaption", frame.caption.slice(0, 140))); board.append(figure);
-    }
-    body.replaceChildren(...[sequencesOf(state) ? heading(stepTitle(state)) : heading(STEP_TITLES["rough-cut"]), board, video, spendLine(state),
+    body.replaceChildren(...[sequencesOf(state) ? heading(stepTitle(state)) : heading(STEP_TITLES["rough-cut"]), ...storyboard(state), video,
+      ...renderReceipt(state.animatic), spendLine(state),
       // A finishing step that failed cost a note rather than the rough cut (HV-030-07), so say so.
       ...(state.lookNotes ?? []).map(note => node("p", note, "environment")),
       node("div", undefined, "review-actions")].filter(Boolean));
-    const number = state.animatic.sequence?.number;
-    body.lastChild.append(button(number ? `Approve and make sequence ${number}'s final` : "Approve and make the final film", () => run(() => flow.approveRoughCut(), number ? `Making sequence ${number}'s final.` : "Making the final film.")),
+    const number = state.animatic?.sequence?.number;
+    if (state.revision) body.append(revisionCost(state));
+    else if (state.savedEdit) body.append(node("p", "Open the shot again to audition its saved direction and make a new rough cut."));
+    else body.lastChild.append(button(number ? `Approve and make sequence ${number}'s final` : "Approve and make the final film", () => run(() => flow.approveRoughCut(), number ? `Making sequence ${number}'s final.` : "Making the final film.")),
       button("Ask the crew for changes", () => run(() => flow.requestChanges(), "Taking it back to the crew."), "secondary"));
-    const output = state.animatic.output; if (output) attach(video, assetUrl(output.hlsUrl), assetUrl(output.mp4Url), assetUrl(output.captionsUrl));
+    const output = state.animatic?.output; if (output) attach(video, assetUrl(output.hlsUrl), assetUrl(output.mp4Url), assetUrl(output.captionsUrl));
   }
 
   /** HV-022-24: the lip-sync hold, the creator's to approve apart from the film's. Shown only while the operator's switch is on. */
@@ -1327,7 +1528,8 @@ export function initStudio({root, api, getProject, setProject, attach, assetUrl,
     const video = node("video"); video.controls = true; video.setAttribute("playsinline", "");
     const views = node("input"); views.type = "number"; views.min = "1"; views.max = "25"; views.value = "3"; views.id = "studio-views";
     const viewsLabel = node("label", "Viewers allowed"); viewsLabel.htmlFor = views.id;
-    const parts = [sequencesOf(state) ? heading(stepTitle(state)) : heading(STEP_TITLES.final), video, spendLine(state), ...(state.finishNotes ?? []).map(note => node("p", note, "environment"))].filter(Boolean);
+    const parts = [sequencesOf(state) ? heading(stepTitle(state)) : heading(STEP_TITLES.final), video,
+      ...renderReceipt(pictureOf(state)), spendLine(state), ...(state.finishNotes ?? []).map(note => node("p", note, "environment"))].filter(Boolean);
     // HV-030-29: a feature's sequence is its own film until the last one is made. HV-030-30: then the
     // Editor joins them, and the joined feature is the one film downloaded and shared.
     const sequences = sequencesOf(state), number = state.sequence, joined = Boolean(sequences && state.joined);
@@ -1335,9 +1537,29 @@ export function initStudio({root, api, getProject, setProject, attach, assetUrl,
       () => run(() => flow.nextSequence(), `Starting sequence ${number + 1}.`)));
     if (joined) parts.push(node("p", `All ${sequences.length} sequences are joined into one film${state.joinedTitled ? ", with its opening title and end credits" : ", without a title or credits"}.`, "environment"));
     if (sequences && number >= sequences.length && !joined) parts.push(button("Ask the Editor to join the sequences again", () => run(() => flow.joinAgain(), "Joining the sequences.")));
-    if (state.final.output?.mp4Url) {const download = node("a", joined ? "Download the feature (MP4)" : sequences ? `Download sequence ${number} (MP4)` : "Download MP4"); download.href = assetUrl(state.final.output.mp4Url); download.download = ""; parts.push(download);}
-    parts.push(viewsLabel, views, button(joined ? "Share the feature with a reviewer" : sequences ? `Share sequence ${number} with a reviewer` : "Share with a reviewer", () => run(() => flow.share(Number(views.value)), "Creating the review link.")));
-    if (state.reviewUrl) parts.push(node("p", `${state.reviewUrl} — ${state.maxViews} viewer(s) can open it.`, "environment"));
+    const actions = node("div", undefined, "studio-share");
+    if (state.final.output?.mp4Url) {const download = node("a", joined ? "Download the feature (MP4)" : sequences ? `Download sequence ${number} (MP4)` : "Download MP4"); download.href = assetUrl(state.final.output.mp4Url); download.download = ""; actions.append(download);}
+    actions.append(viewsLabel, views, button(joined ? "Share the feature with a reviewer" : sequences ? `Share sequence ${number} with a reviewer` : "Share with a reviewer", () => run(() => flow.share(Number(views.value)), "Creating the review link.")));
+    parts.push(actions);
+    if (state.reviewUrl) {
+      const link = node("a", "Open review link");
+      link.href = state.reviewUrl; link.target = "_blank"; link.rel = "noopener noreferrer";
+      const shared = node("div", undefined, "studio-share environment");
+      if (globalThis.navigator?.clipboard?.writeText) {
+        const copy = button("Copy review link", async () => {
+          try {
+            await navigator.clipboard.writeText(state.reviewUrl);
+            copy.textContent = "Review link copied";
+          } catch {
+            tell("Select Open review link and use your browser’s Copy link address command.", true);
+          }
+        }, "secondary");
+        shared.append(copy);
+      }
+      shared.append(link, node("span", `Up to ${state.maxViews} viewers. Earlier links keep their original cut.`));
+      parts.push(shared);
+    }
+    parts.push(...storyboard(state));
     // HV-030-20: the crew's memory of this film, for the creator to keep. The studio keeps no copy.
     if (state.plan?.styleCard) {
       const file = flow.styleCardFile(), download = node("a", "Download my style card");
@@ -1354,8 +1576,9 @@ export function initStudio({root, api, getProject, setProject, attach, assetUrl,
   const spendLine = state => state.spend ? node("p", spendText(state), "environment") : null;
   function render() {
     const state = flow.state;
+    for (const video of body.querySelectorAll("video")) video.hlsInstance?.destroy();
     arrived = pageHeading;
-    ({pitch: renderPitch, questions: renderQuestions, look: renderLook, "rough-cut": renderRoughCut, "lip-sync": renderLipSync, final: renderFinal})[state.step](state);
+    ({pitch: renderPitch, questions: renderQuestions, look: renderLook, revision: renderRevision, "rough-cut": renderRoughCut, "lip-sync": renderLipSync, final: renderFinal})[state.step](state);
     // HV-016-09: what a resumed step could not bring back, said once, above the step itself.
     // HV-030-10: and, when the crew had already made what was asked for, that it was not paid for
     // again -- which is the good news the studio had been keeping to itself.

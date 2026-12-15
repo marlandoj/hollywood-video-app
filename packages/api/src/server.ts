@@ -74,7 +74,8 @@ import {contentHash} from "../../generator/src/capabilities";
 import {generationStage,isTakeStage,latestFinishedCut} from "../../planner/src/render-stage";
 import {reviewPermission,ReviewCapabilityError} from "./review-capability";
 import {ReviewCommentError,ReviewCommentRefused,reviewCommentInput} from "./review-comments";
-import {createReusePlan,type ShotRenderRecord} from "../../planner/src/shot-reuse";
+import {createReusePlan,renderInputHash,type ShotRenderRecord} from "../../planner/src/shot-reuse";
+import {needsShotApproval, SHOT_REVISION_PREFIX} from "../../planner/src/shot-approval";
 import {assertMotionStudyCurrent} from "../../planner/src/motion-studies";
 import {compileWanMovePacketAsync} from "../../generator/src/wan-move-packet";
 import {createShotTakes,shotTakeShots,assertTakeCatalog} from "../../planner/src/takes";
@@ -454,6 +455,25 @@ export function mutualTlsFromEnv(): MutualTlsOptions | null {
 }
 
 const IDEMPOTENCY_KEY_PATTERN = /^[\x21-\x7e]{1,128}$/;
+
+// Only the source, shot and versions are editable. The server supplies the reuse
+// plan and request key so missing fields cannot widen the render to a whole film.
+function shotRevisionRequest(body: Record<string, unknown>, quote: boolean) {
+  const {stage, revisionShotId, sourceJobId, animaticJobId} = body;
+  const allowed = ["stage", "revisionShotId", "sourceJobId", "expectedScriptVersion", "expectedCastingVersion", "expectedDirectionVersion"];
+  if (stage === "final") allowed.push("animaticJobId");
+  if (!quote) allowed.push("generationApproved", "quoteRevision");
+  if (Object.keys(body).some(key => !allowed.includes(key)) || (stage !== "animatic" && stage !== "final")
+    || typeof revisionShotId !== "string" || !revisionShotId
+    || (!(stage === "final" && sourceJobId === null) && (typeof sourceJobId !== "string" || !sourceJobId))
+    || (stage === "final" && (typeof animaticJobId !== "string" || !animaticJobId))) {
+    throw new Error("Name the shot and its source cut. For a final, include the revised rough cut to approve.");
+  }
+  if (!quote && (body.generationApproved !== true || typeof body.quoteRevision !== "string" || !/^[a-f0-9]{64}$/.test(body.quoteRevision))) {
+    throw new DirectionConflict("Review the current estimate and approve this revision before rendering.");
+  }
+  return {revisionShotId, sourceJobId};
+}
 
 /**
  * The prefixes the creator UI imports its modules from. A panel served at
@@ -937,7 +957,7 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServer {
         if(request.method==="GET"&&["/api/graphic-studio.js","/api/audio-studio.js","/api/sound-studio.js","/api/editorial.js","/api/preview-comparison.js","/api/review-notes.js","/api/color-grade.js","/api/line-notes.js"].includes(url.pathname))return new Response(Bun.file(new URL("../../frontend/src/"+url.pathname.split("/").at(-1),import.meta.url)),{headers:{...corsHeaders,"content-type":"text/javascript; charset=utf-8","cache-control":"no-store","x-content-type-options":"nosniff"}});
         if(request.method==="GET"&&url.pathname==="/api/audio-phrases.js")return new Response(Bun.file(new URL("../../frontend/src/audio-phrases.js",import.meta.url)),{headers:{...corsHeaders,"content-type":"text/javascript; charset=utf-8","cache-control":"no-store","x-content-type-options":"nosniff"}});
         // HV-030-03: the studio front door.
-        if (request.method === "GET" && ["/api/studio/app.js", "/api/studio/score.js", "/api/studio/titles.js"].includes(url.pathname))
+        if (request.method === "GET" && ["/api/studio/app.js", "/api/studio/score.js", "/api/studio/titles.js", "/api/studio/shot-revision.js"].includes(url.pathname))
           return new Response(Bun.file(new URL("../../frontend/src/" + (url.pathname.endsWith("app.js") ? "studio.js" : url.pathname.split("/").at(-1)), import.meta.url)), {headers: {...corsHeaders, "content-type": "text/javascript; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff"}});
         if (request.method === "GET" && ["/api/cast/app.js","/api/cast/sheets.js","/api/cast/library.js"].includes(url.pathname)) {
           return new Response(Bun.file(new URL("../../frontend/src/"+(url.pathname.endsWith("sheets.js")?"character-sheets.js":url.pathname.endsWith("library.js")?"actor-library.js":"casting.js"), import.meta.url)), {headers: {
@@ -1110,7 +1130,7 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServer {
               viewfinderSources:[...sources.values()],framingDefaults:DEFAULT_FRAMING,opticsDefaults:DEFAULT_OPTICS,cameraPresets:CAMERA_PRESETS,
               anchorAssets:project.referenceAssets.filter(asset=>asset.source?.kind==="shot-anchor"),
               motionPlans:project.motionStudies.studies.map(s=>({shotId:s.source.id,revision:s.revision,maxShots:s.maxShots})),
-              plan:shots.map(shot=>({...directionEntry(shot,sourceDirection(shot)),durationSec:shot.durationSec,performanceLines:lineSources(shot.dialogue),...pictureView(shot)})),staleShotIds:staleDirections(shots,direction).map(entry=>entry.source.id),
+              plan:shots.map(shot=>({...directionEntry(shot,sourceDirection(shot)),seed:shot.seed,durationSec:shot.durationSec,performanceLines:lineSources(shot.dialogue),...pictureView(shot)})),staleShotIds:staleDirections(shots,direction).map(entry=>entry.source.id),
               history:project.directionHistory.map(value=>({version:value.version,createdAt:value.createdAt,shots:value.entries.length,sceneCuts:value.sceneCuts?.length??0}))},200,headers);
           }
           const body=await jsonBody(request);let direction;
@@ -1562,7 +1582,9 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServer {
           return response({jobId:job.id,stage:job.stage,status:job.status,queueAction:job.queueAction,queueReason:job.queueReason,costUsd:0},202);
         }
 
-        if ((sheetSubmission || takeSubmission || (parts[0] === "api" && parts[1] === "projects" && parts[2] && parts[3] === "jobs")) && request.method === "POST") {
+        const filmRoute = parts[0] === "api" && parts[1] === "projects" && !!parts[2] && parts[3] === "jobs";
+        const filmQuote = filmRoute && parts.length === 5 && parts[4] === "quote";
+        if ((sheetSubmission || takeSubmission || filmQuote || (filmRoute && parts.length === 4)) && request.method === "POST") {
           const authorized = await authorizedProject(request, parts[2]);
           if (!authorized) return response({ error: "unauthorized" }, 401);
           const { project } = authorized;
@@ -1580,6 +1602,13 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServer {
           if(!sheetSubmission&&!takeSubmission && body.stage!==undefined && !["animatic","final"].includes(body.stage as string))return response({error:"Unknown film render stage."},400);
           const characterSheet=sheetSubmission ? createCharacterSheet(casting,parseFountain(scriptText),parts[4]!,body.settings) : undefined;
           const direction=currentDirection(project.id,project.directionHistory);
+          const revision = filmRoute && (filmQuote || ["revisionShotId", "sourceJobId", "quoteRevision"].some(field => Object.hasOwn(body, field)))
+            ? shotRevisionRequest(body, filmQuote) : null;
+          if (revision) {
+            if (project.format === "feature" && project.sequences) throw new DirectionConflict("Choose a reel or short. This feature renders in sequences.");
+            if (body.expectedScriptVersion !== scriptVersion || body.expectedCastingVersion !== casting.version || body.expectedDirectionVersion !== direction.version)
+              throw new DirectionConflict("The screenplay, cast or direction changed. Review a new shot estimate.");
+          }
 
           const grant = typeof body.operatorGrant === "string" ? verifyOperatorGrant(body.operatorGrant, project.id) : null;
           const tier: Tier = grant ? "elevated" : "free",parsedScript=parseFountain(scriptText);
@@ -1616,30 +1645,39 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServer {
             }
             const approval = await projects.animaticApproval(project.id, animatic.id);
             if(animatic.livingScript||approval?.livingScriptReview||animatic.currentFilm||approval?.currentFilmReview)throw new DirectionConflict("Use the screenplay-specific generation flow for this preview.");
-            if (!approval || approval.decision !== "approved") {
+            if (!shotTakes && needsShotApproval(animatic) && (!revision || animatic.shotReuse?.forceShotIds[0] !== revision.revisionShotId))
+              throw new DirectionConflict("Use the estimate for this revised shot before making its final.");
+            if (revision && (animatic.status !== "done" || !animatic.output || !(artifactLinkExpiry(animatic, project) > Date.now())))
+              throw new DirectionConflict("Review a finished, available rough cut before revising the final.");
+            if (!filmQuote && (!approval || approval.decision !== "approved")) {
               return response({ error: "the animatic must be approved before final generation" }, 403);
             }
-            if (animatic.scriptVersion !== scriptVersion || approval.scriptVersion !== animatic.scriptVersion) {
+            if (animatic.scriptVersion !== scriptVersion || (!filmQuote && approval?.scriptVersion !== animatic.scriptVersion)) {
               return response({ error: "the screenplay changed after the animatic rendered; render and approve a new animatic first" }, 409);
             }
-            if (!castingMatches(animatic.casting, casting) || (approval.castingVersion ?? 0) !== casting.version
-              || (casting.version > 0 && approval.castingRevision !== casting.revision)) return response({error: "The cast changed after this preview. Render and approve a new preview first."}, 409);
-            if(!directionMatches(animatic.direction,direction)||(approval.directionVersion??0)!==direction.version||(direction.version>0&&approval.directionRevision!==direction.revision))throw new DirectionConflict("The shot directions changed after this preview. Render and approve a new preview first.");
-            if(shotTakes&&(animatic.shotTakes?.revision!==shotTakes.revision||approval.takeRevision!==shotTakes.revision))throw new DirectionConflict("Approve this exact take group before final rendering.");
-            if(!shotTakes&&approval.takeRevision!==undefined)throw new DirectionConflict("A take comparison cannot approve a full film.");
+            if (!castingMatches(animatic.casting, casting) || (!filmQuote && ((approval?.castingVersion ?? 0) !== casting.version
+              || (casting.version > 0 && approval?.castingRevision !== casting.revision)))) return response({error: "The cast changed after this preview. Render and approve a new preview first."}, 409);
+            if (!directionMatches(animatic.direction, direction) || (!filmQuote && ((approval?.directionVersion ?? 0) !== direction.version
+              || (direction.version > 0 && approval?.directionRevision !== direction.revision)))) throw new DirectionConflict("The shot directions changed after this preview. Render and approve a new preview first.");
+            if(shotTakes&&(animatic.shotTakes?.revision!==shotTakes.revision||approval?.takeRevision!==shotTakes.revision))throw new DirectionConflict("Approve this exact take group before final rendering.");
+            if(!shotTakes&&approval?.takeRevision!==undefined)throw new DirectionConflict("A take comparison cannot approve a full film.");
             // HV-034-02: one look per sequence: its final reads the bible its rough cut read.
             if(animatic.sequence&&sequence&&animatic.sequence.bibleRevision!==sequence.bibleRevision&&sameSequence(withoutBible(animatic.sequence),withoutBible(sequence)))
               return response({error:"The style bible changed after this sequence's rough cut. Make its rough cut again, so its final keeps the bible's look."},409);
             // HV-030-29: a sequence's final follows that sequence's own approved rough cut.
             if(!sameSequence(animatic.sequence,sequence))return response({error:"That rough cut is of another sequence. Approve this sequence's rough cut first."},409);
-            animaticApprovedAt = approval.at;
+            animaticApprovedAt = approval?.at ?? null;
           }
 
-          const clientKey = body.idempotencyKey === undefined ? `${stage}:${scriptVersion}:cast-${casting.version}${shotTakes?":"+shotTakes.revision:characterSheet?":"+characterSheet.revision:direction.version?":direction-"+direction.version:""}${sequence?`:sequence-${sequence.number}-${sequence.planRevision.slice(0,16)}${sequence.bibleRevision?`:bible-${sequence.bibleRevision.slice(0,16)}`:""}`:""}` : body.idempotencyKey;
+          // A lost response retried with the same reviewed inputs finds the same job, even
+          // if it was the project's first final. A quote never returns an admission instead.
+          const clientKey = revision ? SHOT_REVISION_PREFIX + contentHash(body)
+            : body.idempotencyKey === undefined ? `${stage}:${scriptVersion}:cast-${casting.version}${shotTakes?":"+shotTakes.revision:characterSheet?":"+characterSheet.revision:direction.version?":direction-"+direction.version:""}${sequence?`:sequence-${sequence.number}-${sequence.planRevision.slice(0,16)}${sequence.bibleRevision?`:bible-${sequence.bibleRevision.slice(0,16)}`:""}`:""}` : body.idempotencyKey;
           if (typeof clientKey !== "string" || !IDEMPOTENCY_KEY_PATTERN.test(clientKey)) {
             return response({ error: "idempotencyKey must be 1-128 printable ASCII characters" }, 400);
           }
-          const existing = await projectJobWithKey(scopedJobs, project.id, `${project.id}:${clientKey}`);
+          if (!revision && clientKey.startsWith(SHOT_REVISION_PREFIX)) throw new DirectionConflict("Use the shot revision estimate for this request key.");
+          const existing = filmQuote ? undefined : await projectJobWithKey(scopedJobs, project.id, `${project.id}:${clientKey}`);
           if(existing?.dialogueReplacement)throw new DirectionConflict("This key belongs to a dialogue replacement. Use a new key for generation.");
           if(existing?.livingScript)throw new DirectionConflict("This key belongs to a pending screenplay proposal. Use its original generation flow.");
           if(existing&&!takeQuote&&(shotTakes||isTakeStage(existing.stage))&&(existing.stage!==stage||existing.shotTakes?.revision!==shotTakes?.revision))throw new DirectionConflict("This idempotency key belongs to a different take plan or render stage. Use a new key.");
@@ -1672,7 +1710,27 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServer {
           if((body.reuseUnchanged||body.forceShotIds!==undefined)&&(shotTakes||characterSheet))throw new Error("Selective reuse applies to full film previews and finals.");
           if(body.forceShotIds!==undefined&&body.reuseUnchanged!==true)throw new Error("Enable selective reuse before choosing forced shot renders.");
           let shotReuse:ReturnType<typeof createReusePlan>|undefined;
-          if(body.reuseUnchanged===true){const sources=(await projectJobs(project.id)).reverse();
+          if (revision) {
+            // Unlike a general selective render, the single-shot promise names one source
+            // cut. No other job may fill a gap, and no other shot may become a purchase.
+            const {revisionShotId, sourceJobId} = revision;
+            const sources: Job[] = [];
+            if (sourceJobId === null) {
+              if ((await projectJobs(project.id)).some(job => job.stage === "final"))
+                throw new DirectionConflict("This film already has a final render. Select its source to reuse unchanged shots.");
+            } else {
+              const source = await scopedJobs(project.id).get(sourceJobId);
+              if (!source || source.projectId !== project.id || source.stage !== stage || source.status !== "done"
+                || source.sequence || source.livingScript || source.currentFilm || !(artifactLinkExpiry(source, project) > Date.now())
+                || source.output?.shotRenders?.length !== shots.length || source.output.shotRenders.some((row, i) => row.shotId !== shots[i]!.id))
+                throw new DirectionConflict("The selected cut is unavailable or its shot list changed. Reopen the original cut to try again.");
+              mediaPermission(source, project);
+              sources.push(source);
+            }
+            shotReuse = createReusePlan({projectId: project.id, stage, tier, scriptText, casting, direction, providerPlan}, sources, [revisionShotId]);
+            if (sourceJobId !== null && shotReuse.shots.length !== shots.length - 1)
+              throw new DirectionConflict("An unchanged shot cannot be verified against this cut. Review the source and its settings. No replacements were requested.");
+          } else if(body.reuseUnchanged===true){const sources=(await projectJobs(project.id)).reverse();
             shotReuse=createReusePlan({projectId:project.id,stage,tier,scriptText,casting,direction,providerPlan,...(sequence?{sequence}:{}),...(styleBible?{styleBible}:{})},sources,body.forceShotIds??[],Date.now(),await checkpointedShots(sources,stage));}
           const rich = providerPlan.pool.some(entry => entry.snapshot.adapter === "rich-animatic");
           let minimumEstimateUsd = 0,maximumEstimateUsd=0;
@@ -1701,12 +1759,24 @@ export function createApiServer(options: ApiServerOptions = {}): ApiServer {
           }
           if (minimumEstimateUsd > costCapUsd + 1e-9) throw new BudgetError("The render exceeds its generation budget; shorten the screenplay.");
           if(takeQuote)return response({plan:shotTakes,stage,minimumEstimateUsd,maximumEstimateUsd,costCapUsd,perTakeCapUsd:providerPlan.maxShotUsd,providerPlanRevision:providerPlan.revision},200,{"cache-control":"private, no-store"});
-          const id = crypto.randomUUID();
           // HV-019-06: hold what this render can actually spend -- the dearest eligible provider for every
           // shot, for every attempt the retry policy allows -- never more than its cap. Holding the flat cap
           // ($5 a shot) made a 10-shot film hold $50 and stopped it at the $40 film limit although it costs
           // about $4. The job still cannot spend past its hold (the ledger refuses and the render stops).
           const budgetReservedUsd = paid ? (shotReuse?.shots.length===shots.length?0:renderHold(maximumEstimateUsd, costCapUsd)) : 0;
+          if (revision) {
+            if (!shotReuse) throw new DirectionConflict("A verified reuse plan is required to revise one shot.");
+            const reusedShotIds = shotReuse.shots.map(record => record.shotId);
+            const freshShots = shots.filter(shot => !reusedShotIds.includes(shot.id));
+            const freshShotIds = freshShots.map(shot => shot.id);
+            const estimate = {stage, minimumEstimateUsd, maximumEstimateUsd, costCapUsd, budgetReservedUsd, reusedShotIds, freshShotIds};
+            const freshInputs = freshShots.map(shot => renderInputHash({projectId: project.id, stage, tier, scriptText, casting, direction, providerPlan}, shot));
+            const quoteRevision = contentHash({projectId: project.id, ...revision, scriptVersion, casting: casting.revision,
+              direction: direction.revision, animaticJobId, provider: providerPlan.revision, reuse: shotReuse.revision, freshInputs, estimate});
+            if (filmQuote) return response({...estimate, quoteRevision}, 200, {"cache-control": "private, no-store"});
+            if (quoteRevision !== body.quoteRevision) throw new DirectionConflict("The estimate or reusable media changed. Review the new estimate before rendering.");
+          }
+          const id = crypto.randomUUID();
           const input = {
             id,
             traceparent: telemetry.carrier(),

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Hollywood Video private staging</title>
+<title>Rough Cut · Private staging</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%234f62d8'/%3E%3Cpath d='M9 9h4l3 5 3-5h4l-5 8v6h-4v-6z' fill='%23f4f3fb'/%3E%3C/svg%3E" />
 <meta name="hv-api-base" content="" />
 <meta name="referrer" content="no-referrer" />
@@ -306,6 +306,43 @@
   .studio-questions li { margin: 1rem 0; }
   .studio-questions label { display: flex; gap: .5rem; align-items: flex-start; min-height: 44px; }
   .advanced-switch { display: inline-flex; gap: .5rem; align-items: center; min-height: 44px; margin-left: auto; }
+  .studio-panel, .review-panel { width: 100%; margin-inline: auto; }
+  .studio-panel video, .review-panel video { margin-block: 1rem; }
+  .studio-panel .storyboard-strip { scroll-snap-type: x proximity; }
+  .studio-panel .storyboard-strip figure { scroll-snap-align: start; display: flex; flex-direction: column; gap: .5rem; }
+  .studio-panel .storyboard-strip button { width: 100%; }
+  .studio-panel .storyboard-strip figcaption { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+  .studio-panel :is(input:not([type=checkbox],[type=radio]),select), .quick-audition fieldset {
+    border: 1px solid var(--control-border); border-radius: .5rem; padding: .6rem; background: var(--surface); font: inherit; min-height: 44px;
+  }
+  .studio-panel > .status:empty { min-height: 0; margin: 0; padding: 0; border: 0; }
+  .quick-audition, .revision-estimate, .revision-receipt { overflow-wrap: anywhere; }
+  .quick-audition details, .revision-receipt details { margin-block: .5rem; }
+  .quick-audition summary, .revision-receipt summary { min-height: 44px; padding-block: .625rem; cursor: pointer; font-weight: 650; }
+  .quick-audition .take-grid { margin: .5rem 0; }
+  .quick-audition .take-tabs button { width: auto; }
+  .quick-audition .take-player button[aria-pressed=true] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  .quick-audition video { aspect-ratio: 16/9; }
+  .revision-estimate, .revision-receipt, .take-context {
+    background: var(--surface); padding: .75rem 1.25rem; border: 1px solid var(--line); border-radius: .75rem; margin-block: 1rem;
+  }
+  .revision-estimate h3, .revision-receipt p, .take-context details { margin: 0; }
+  .revision-estimate button { margin: .25rem .5rem .25rem 0; }
+  #review-comment { margin-top: 1rem; }
+  .revision-receipt strong { color: var(--success); }
+  .revision-receipt details p { font: .8rem/1.6 ui-monospace, monospace; }
+  .studio-share { display: flex; gap: .75rem; flex-wrap: wrap; align-items: center; margin-block: 1rem; }
+  .studio-share a { display: inline-flex; align-items: center; min-height: 44px; }
+  .studio-panel:has(.quick-audition) > .intro, .studio-panel:has(h2) > .intro, .studio-panel:has(.quick-audition) > h1,
+  .studio-panel:has(h2) > h1, .advanced-switch[hidden] { display: none; }
+  main:has(.quick-audition, .studio-panel h2, .review-panel:not([hidden])) { padding-block: 1.5rem; }
+  @media (max-width: 38rem) {
+    header { flex-wrap: wrap; gap: .5rem; padding-block: .75rem; }
+    .advanced-switch { margin-left: 0; }
+    .review-panel .intro { margin-block: 1rem; }
+    .review-actions { gap: .5rem; }
+    .review-actions button { flex: 1; padding-inline: .5rem; }
+  }
   /* HV-016-33: the crew's line notes beside the screenplay. Accept and Skip are pressed-state buttons; the pressed one is filled. */
   .line-notes { min-width: 0; margin-block: 2rem; padding-top: 1rem; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
   .line-notes [hidden] { display: none; }
@@ -321,7 +358,7 @@
 </head>
 <body>
 <header>
-  <div class="wordmark">Hollywood Video</div>
+  <div class="wordmark">Rough Cut</div>
   <div class="environment">Private staging</div>
   <label class="advanced-switch"><input type="checkbox" id="advanced"> Advanced: Director's desk</label>
 </header>
@@ -426,7 +463,7 @@
   // HV-016-33: the saved script version the box shows, so the crew's line notes are taken only against it.
   let scriptVersion = null, lineNotes = null;
   const {showSpeechReviews}=await import(`${apiBase}/api/direction/performances.js`);
-  const {initStudio,STALL_LIMIT_MS,PERSONA_TITLES}=await import(`${apiBase}/api/studio/app.js`);
+  const {initStudio,STALL_LIMIT_MS,PERSONA_TITLES,revisionOf}=await import(`${apiBase}/api/studio/app.js`);
   const { initCasting } = await import(`${apiBase}/api/cast/app.js`);
   const {showSharedActor}=await import(`${apiBase}/api/cast/library.js`);
   const sharedRequest=token=>api("/api/cast-library/actor",{headers:{authorization:"Bearer "+token}});
@@ -485,7 +522,7 @@
     try {await castEditor.open();} finally {document.querySelector("#edit-cast").disabled = false;}
   };
 
-  const {initDirection}=await import(`${apiBase}/api/direction/app.js`);
+  const {initDirection,initTakes}=await import(`${apiBase}/api/direction/app.js`);
   const directionEditor=initDirection({panel:document.querySelector("#direction-panel"),prepare:saveScreenplay,assetUrl:path=>apiBase+path,
     prepareGeneration:async()=>{if(!document.querySelector("#rights").checked)throw new Error("Confirm screenplay rights before generating takes.");await saveScreenplay();await api(`/api/projects/${project.projectId}/rights`,{method:"POST",headers:authHeaders({"content-type":"application/json"}),body:JSON.stringify({attested:true})});},
     motionDownload:async(shotId,revision)=>{const id=project.projectId,response=await fetch(`${apiBase}/api/projects/${id}/direction/${encodeURIComponent(shotId)}/subject-motion/export?revision=${encodeURIComponent(revision)}`,{headers:authHeaders(),credentials:"omit",redirect:"error"});if(!response.ok){const body=await response.json().catch(()=>({}));throw new Error(body.error||"Native inputs could not be exported.");}const blob=await response.blob();if(project?.projectId!==id)throw new Error("The open project changed. Reload the movement plan.");return blob;},
@@ -857,6 +894,8 @@
     } else if (finalCut) {
       showVideo(finalCut);
       setStatus("Resumed. Your export is ready.", "success");
+    } else if (revisionOf?.(active ?? animatic)) {
+      setStatus("Open Studio to review the shot revision and approve its estimate.");
     } else if (active) {
       const done = await pollJob(active.id);
       if (done.stage === "final") {
@@ -983,7 +1022,7 @@
     try{localStorage.setItem("hv-advanced",on?"1":"0");}catch{}};
   advanced.addEventListener("change",()=>showDesk(advanced.checked));
   let deskPreferred=false;try{deskPreferred=localStorage.getItem("hv-advanced")==="1";}catch{}
-  const studio=initStudio({root:studioPanel,api,getProject:()=>project,setProject:value=>{project=value;history.replaceState(null,"",`#/p/${value.token}`);},attach,assetUrl:path=>apiBase+path});
+  const studio=initStudio({root:studioPanel,api,initTakes,getProject:()=>project,setProject:value=>{project=value;history.replaceState(null,"",`#/p/${value.token}`);},attach,assetUrl:path=>apiBase+path});
   // HV-016-09: a reopened project link used to force the Director's desk, because the studio could
   // not rebuild its step. It can now, so the link opens the studio unless this browser has asked for
   // the desk. The desk is still rebuilt behind the switch, so flipping it shows the same project.

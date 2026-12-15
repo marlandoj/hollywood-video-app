@@ -20,6 +20,7 @@ import {assertCurrentFilmRuntimeIdempotency as assertCurrentFilmIdempotency,asse
 import {assertEditAssemblyPermission,validateEditAssemblyOutput,type EditAssemblyRenderPlan} from "../../planner/src/edit-assembly-jobs";
 import {dialogueSourceJobId,dialogueAuditionInputs,assertDialogueAuditionInputs,assertDialogueAccess,assertDialogueSourceAvailable,assertDialogueIdempotency,validateDialogueJob} from "../../planner/src/dialogue-jobs";
 import {isTakeStage} from "../../planner/src/render-stage";
+import {assertShotApproval, needsShotApproval} from "../../planner/src/shot-approval";
 import {validateReusePlan,sourceRenderRecord,ShotReuseError} from "../../planner/src/shot-reuse";
 import type {Shot} from "../../planner/src/index";
 import {shotTakeShots,assertTakeCatalog} from "../../planner/src/takes";
@@ -376,6 +377,7 @@ export class PostgresCostLedger {
       if (!job.leaseExpiresAt || new Date(job.leaseExpiresAt).getTime() <= now) throw new LeaseError(job.id, "lease_expired", job.claimedBy);
       await assertLivingScriptTransaction(tx,job,project.body as PersistedProject,now);
       await assertCurrentFilmTransaction(tx,job,project.body as PersistedProject,now);
+      if (needsShotApproval(job)) assertShotApproval(job, project.body as PersistedProject, now);
       if(job.currentFilm){
         validateCurrentFilmJob(job);const slot=job.currentFilm.materialization.slots.find(value=>value.renderId===attempt.shotId);
         if(!slot)throw new Error("The dispatch does not name an admitted current-film slot.");
