@@ -66,7 +66,7 @@ function fake(overrides = {}) {
   const api = async (path, options = {}) => {
     const method = options.method ?? 'GET', body = typeof options.body === 'string' ? JSON.parse(options.body) : options.body;
     calls.push({method, path, body});
-    if (/^GET \/api\/jobs\//.test(`${method} ${path}`) && !responses[`${method} ${path}`]) {
+    if (method === 'GET' && path.startsWith('/api/jobs/') && !responses[`${method} ${path}`]) {
       const id = path.split('/').at(-1);
       return {id, status: 'done', outputRevision: 'r'.repeat(64), storyboard: [], output: {}};
     }
@@ -174,7 +174,9 @@ test('and no picture render in the studio mints a key that cannot dedupe', async
   // the five finishing steps, each with its key fixed by what it finishes.
   expect(source.match(/idempotencyKey: (`[^`]*`|\w+)/g)).toEqual(['idempotencyKey: base', 'idempotencyKey: key', 'idempotencyKey: `crew-music-${picture.id}`', 'idempotencyKey: `${request.idempotencyKey}-retry-${lost}`',
     'idempotencyKey: `crew-titles-${cut.id}`', 'idempotencyKey: `crew-final-${animatic.id}-retry-${stopped.length}`']);
-  expect(source.match(/askFinishing\("[a-z-]+"/g)).toEqual(['askFinishing("titles"', 'askFinishing("join"', 'askFinishing("voice-take"', 'askFinishing("voices"', 'askFinishing("score"']);
+  // Both a retained mix and a new mix are keyed by the destination cut.
+  expect(source.match(/askFinishing\("[a-z-]+"/g)).toEqual(['askFinishing("titles"', 'askFinishing("join"', 'askFinishing("voice-take"', 'askFinishing("voices"', 'askFinishing("score"', 'askFinishing("score"']);
+  expect(source).toContain('askFinishing("score", path, `crew-score-${cut.id}`');
   expect(source).toContain('askFinishing("voices", projectPath(`/dialogue/${final.id}`), `crew-voices-${final.id}`');
   expect(source).toContain('const key = `crew-voice-${line.sceneIndex}-${line.source.index}-${line.source.hash.slice(0, 16)}-${line.characterId.slice(0, 8)}-${voice.policyRevision.slice(0, 12)}`;');
   expect(source).toContain('const key = ambience.length ? `crew-score-ambience-${cut.id}` : `crew-score-${cut.id}`;');

@@ -4,6 +4,36 @@ Film previews and finals can reuse verified unchanged shots from earlier complet
 
 The new cut still requires the normal current-screenplay preview and explicit approval before final generation. Reuse does not adopt or approve an earlier whole cut. The result identifies fresh and reused shot counts and lists reused shot IDs. Requested points from the subject-motion workbench remain input preparation only and are not applied to film generation by this feature.
 
+## One shot from Studio
+
+The [Studio audition](SHOT-TAKES.md) uses a narrower mode of the same renderer.
+An owner requests an estimate with `POST /api/projects/:id/jobs/quote`. Send
+`stage`, `revisionShotId`, `sourceJobId`, `expectedScriptVersion`,
+`expectedCastingVersion` and `expectedDirectionVersion`. For a final, include
+the revised `animaticJobId`. Each source is the matching stage of the original
+film. Only a first final may specify a null source, with every shot priced.
+The estimate creates no job or hold.
+
+Approval sends those same fields to `POST /api/projects/:id/jobs` with
+`generationApproved: true` and the returned `quoteRevision`. This digest
+binds the inputs, stage, preview, provider plan, selected sources, costs and
+hold. A final also requires the existing approval for that exact preview.
+Retries use the same request key. Take and revision jobs check current rights,
+script, cast, direction and applicable preview approval before each provider
+attempt. A stale request stops.
+
+The chosen shot is forced fresh. Every other shot must match the named cut.
+Ineligible sources stop the estimate. Missing or damaged files stop the worker
+when copied. The only approved generation is the fresh work on the estimate.
+The reuse receipt covers individual clips. The assembled export has its own
+hash, captions and provenance.
+
+The revision can reapply the crew's retained voice auditions and sound session
+with matching permissions, revisions and timing. There is no new voice or
+music order. If finishing fails, Studio reports the skipped step and keeps
+the preceding cut. Temporary speech may vary on a fresh shot, as described
+in [character voices](CHARACTER-VOICES.md). Lip-sync stays separately gated.
+
 ## Eligibility and evidence
 
 New film renders with an admitted provider plan record a per-shot input hash and exact video/poster/source-poster checksums. The hash includes the project, render stage, tier, provider-plan revision, scene heading, source and directed prompts, dialogue, seed, duration, character IDs, private reference entries and normalized shot settings. Global screenplay/cast/direction version numbers do not invalidate otherwise identical shot inputs; changing their effective per-shot content does. Preview clips cannot substitute for final video, and another project's clips cannot be selected. Legacy results without verified shot records are rendered fresh.

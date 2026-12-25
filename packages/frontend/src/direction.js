@@ -6,6 +6,7 @@ import {initSceneCuts} from "./scene-cuts.js";
 import {showCoverage} from "./coverage.js";
 import {initViewfinder} from "./viewfinder.js";
 import {initTakes} from "./takes.js";
+export {initTakes};
 import {initSubjectMotion} from "./subject-motion.js";
 import {initContinuity} from "./continuity.js";
 export function initDirection({panel,request,prepare,changed,assetUrl,image,takeRequest,prepareGeneration,motionDownload}) {

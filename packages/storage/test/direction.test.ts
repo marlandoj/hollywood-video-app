@@ -104,6 +104,30 @@ pgtest("admission and approval recheck the current direction while holding the p
   expect(currentDirection(user.projectId,current.directionHistory)).toEqual(second);
   await expect(projects.saveShotDirection(user.token,"shot-1-1",{},2,1,source().sourceHash)).rejects.toThrow("screenplay changed");
 });
+pgtest("a direction edit after admission stops a shot revision before a provider attempt is recorded", async () => {
+  const user = await owner(), direction = await save(user, 0), draft = input(user.projectId, direction);
+  const root = mkdtempSync(join(tmpdir(), "hv-shot-approval-pg-"));
+  const previous = process.env.HV_ANIMATIC_PROVIDER_POOL;
+  try {
+    process.env.HV_ANIMATIC_PROVIDER_POOL = '["legacy-mock"]';
+    draft.idempotencyKey = user.projectId + ":shot-revision-" + "1".repeat(64);
+    draft.casting = currentCasting(user.projectId);
+    draft.providerPlan = createProviderPlan("animatic", 1);
+    draft.shotReuse = createReusePlan(draft, [], ["shot-1-1"]);
+    await new PostgresCostLedger(api).admit(user.projectId, draft, 500);
+    await save(user, 1, {lensMm: 35});
+    const result = await processNextJob(jobs, root, {ledger, reviewQueue: new PostgresReviewQueue(worker)});
+    expect(result?.id).toBe(draft.id);
+    expect(result?.status).toBe("cancelled");
+    expect(result?.cancelReason).toContain("changed after approval");
+    expect(await admin.sql`select id from hv_provider_attempts where job_id=${draft.id}`).toHaveLength(0);
+    expect(await admin.sql`select job_id from hv_reservations where job_id=${draft.id}`).toHaveLength(0);
+  } finally {
+    if (previous === undefined) delete process.env.HV_ANIMATIC_PROVIDER_POOL;
+    else process.env.HV_ANIMATIC_PROVIDER_POOL = previous;
+    rmSync(root, {recursive:true, force:true});
+  }
+});
 pgtest("fixed-duration speech refusal makes no image request, stops retries and releases paid PostgreSQL holds",async()=>{
   const user=await owner(),direction=await save(user,0,{durationFrames:30,previewMove:"static"}),root=mkdtempSync(join(tmpdir(),"hv-direction-speech-"));
   const config={HV_ANIMATIC_PROVIDER_POOL:'["image:fal:flux-schnell"]',HV_NARRATION:"1",HV_ANIMATIC_CAPTIONS:"0",FAL_KEY:"direction-speech-closed-fixture-only"},original=Object.fromEntries(Object.keys(config).map(key=>[key,process.env[key]]));

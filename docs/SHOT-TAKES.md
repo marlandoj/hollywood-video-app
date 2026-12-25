@@ -7,7 +7,28 @@ shot planning limit. Rendering a group does not change the film direction.
 
 ## Creator workflow
 
-Open **Save screenplay and direct shots**, then **Compare takes** on a source shot.
+For a reel or short in Studio, choose **Audition shot** on the storyboard or
+under the finished film. Expand **Saved settings** to check the cast, wardrobe,
+locked looks, voice choices, lines and direction. Two drafts are ready to estimate.
+Take A starts with the saved view. B and the optional C vary framing, lens and
+seed. Use the framing menus to change those choices.
+
+1. Select **Estimate draft takes**. Check the range and caps, then choose
+   **Approve and render drafts**. Editing the draft clears its estimate.
+2. Play or step the takes together. Select a take, then confirm **Adopt Take B
+   direction** (or A or C). This saves the direction and seed. The rendered
+   draft stays in take history. The next render can look different.
+3. Check the new preview estimate and the list of shots to copy. Approve the
+   preview, watch it, then review the separate final estimate. With a prior
+   final, only the chosen shot may be rendered again. The first final requires
+   approval for the entire film. See [selective rendering](SELECTIVE-RENDERING.md).
+4. Expand **Verified video files** to see the reused shots and SHA-256 hashes.
+   Share the result with a new expiring link. Earlier links keep their cut and
+   their original limits. Going back after adoption leaves the new direction saved.
+
+The quick path uses the existing Studio film jobs. Feature sequences, editorial
+timelines and pending screenplay proposals keep their existing controls.
+For the full controls in the Director's desk, open **Save screenplay and direct shots**, then **Compare takes** on a source shot.
 Adjust A/B/C labels, seeds, focal lengths, fixed durations and storyboard moves.
 Other direction settings, including private frame anchors, inherit from the saved
 shot. The API accepts every supported direction setting independently for each take.
@@ -33,9 +54,12 @@ The film then needs a new full-film preview and approval. Adoption chooses setti
 it does not splice the rendered take's bytes into an existing film, and a seed does
 not guarantee deterministic output from a remote model.
 
-Unsaved take fields survive group refresh and shot-plan reload in the open page.
+On the desk, unsaved take fields survive group refresh and shot-plan reload in the open page.
 A full browser reload loses unsaved take fields; submitted groups remain in the
 project. The UI lists the most recent 20 groups for the selected source shot.
+Studio filters those groups to current drafts for this shot, script, cast and
+direction. See the [private staging rehearsal](SHOT-AUDITION-REHEARSAL.md)
+for the reference study and browser test.
 
 ## Private API
 

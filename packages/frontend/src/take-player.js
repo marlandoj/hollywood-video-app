@@ -1,5 +1,5 @@
 /** One media clock drives the comparison; buffering pauses the whole group. */
-export function takePlayer({parent,clips,assetUrl,selected,select}) {
+export function takePlayer({parent,clips,assetUrl,selected,select,compact=false}) {
   const node=(tag,text)=>{const e=document.createElement(tag);if(text!==undefined)e.textContent=text;return e;};
   const button=(label,action)=>{const e=node("button",label);e.type="button";e.className="secondary";e.onclick=action;return e;};
   const root=node("div"),tabs=node("div"),grid=node("div"),controls=node("div"),status=node("p"),time=node("output"),seek=node("input"),audio=node("input");
@@ -15,12 +15,13 @@ export function takePlayer({parent,clips,assetUrl,selected,select}) {
     const caption=node("p",mode+" · "+clip.durationSec.toFixed(2)+" s · seed "+clip.seed+" · $"+clip.costUsd.toFixed(3));caption.className="environment";
     const links=node("details");links.append(node("summary","Download "+clip.label));const actions=node("div");actions.className="result-actions";
     for(const [label,path]of [["MP4",clip.mp4Url],["Captions",clip.captionsUrl],["Provenance",clip.manifestUrl]]){const a=node("a",label);a.href=assetUrl(path);a.download="";actions.append(a);}links.append(actions);
-    card.append(node("h4",clip.label),video,caption,links);videos.push(video);cards.push(card);choices.push(choice);grid.append(card);tabs.append(choice);
+    const heading=clip.directionLabel?clip.label+" · "+clip.directionLabel:clip.label;
+    card.append(node("h4",heading),video,caption,links);videos.push(video);cards.push(card);choices.push(choice);grid.append(card);tabs.append(choice);
     video.addEventListener("waiting",()=>{if(wanted&&!finished(i)){videos.forEach(v=>v.pause());status.textContent="Buffering all takes…";}});
     video.addEventListener("error",()=>{pause();status.textContent="A take could not load. Refresh the groups to renew its private media link.";});
   });
   const play=button("Play all takes",()=>{if(wanted){pause();return;}if(position>=duration)move(0);wanted=true;play.textContent="Pause all takes";status.textContent="Starting comparison…";resume();});
-  function pause(){wanted=false;epoch++;videos.forEach(v=>v.pause());play.textContent="Play all takes";}
+  function pause(){wanted=false;epoch++;videos.forEach(v=>v.pause());play.textContent="Play all takes";status.textContent="Comparison paused.";}
   function move(value){pause();position=Math.min(duration,Math.max(0,value));videos.forEach((v,i)=>{if(v.readyState>0)v.currentTime=Math.min(position,endAt(i));});display();}
   function display(){seek.value=String(position);time.textContent=position.toFixed(2)+" / "+duration.toFixed(2)+" s · frame "+Math.round(position*30);}
   async function resume(){if(starting||disposed||!wanted||!ready())return;starting=true;const version=epoch;
@@ -38,6 +39,8 @@ export function takePlayer({parent,clips,assetUrl,selected,select}) {
   seek.addEventListener("input",()=>{move(Number(seek.value));status.textContent="Paused at the selected comparison time.";});
   audio.type="checkbox";audio.addEventListener("change",applySelection);const audioLabel=node("label","Hear selected take only");audioLabel.className="attestation";audioLabel.prepend(audio);
   controls.append(play,button("Previous frame",()=>move(position-1/30)),button("Next frame",()=>move(position+1/30)),audioLabel);
-  root.append(node("p","Playback starts at the same time for every take. Shorter takes hold their last frame. Audio comes only from the selected take when enabled."),tabs,grid,controls,seek,time,status);parent.append(root);applySelection();display();tick();
+  if(compact)tabs.className+=" take-tabs";
+  else root.append(node("p","Playback starts at the same time for every take. Shorter takes hold their last frame. Audio comes only from the selected take when enabled."));
+  root.append(tabs,grid,controls,seek,time,status);parent.append(root);applySelection();display();tick();
   return {pause,destroy(){disposed=true;pause();cancelAnimationFrame(frame);videos.forEach(v=>{v.removeAttribute("src");v.load();});root.remove();}};
 }
